@@ -30,7 +30,7 @@ const {
   Paragraph, TextRun, Math, MathRun,
   Table, TableRow, TableCell,
   Header, Footer,
-  PageNumber, AlignmentType, LineRuleType, HeadingLevel,
+  PageNumber, NumberFormat, AlignmentType, LineRuleType, HeadingLevel,
   LevelFormat, BorderStyle, WidthType, ShadingType, VerticalAlign,
   TableOfContents, PageBreak, ImageRun,
 } = require('docx');
@@ -285,10 +285,23 @@ function parseInlineContentWithCitations(text) {
 // Helper: body paragraph (首行缩进 2 字符, 单倍行距) - supports inline formulas
 // ─────────────────────────────────────────────────────────────────────────────
 
+
+/**
+ * Clean redundant spaces between CJK characters and digits/Latin letters
+ * while preserving normal spaces between English words.
+ */
+function cleanCjkSpacing(text) {
+  if (!text) return text;
+  return text
+    .replace(/([\u4e00-\u9fff]) +([A-Za-z0-9])/g, '$1$2')
+    .replace(/([A-Za-z0-9%]) +([\u4e00-\u9fff])/g, '$1$2');
+}
+
 function makeBodyParagraph(text, overrides = {}) {
-  const children = containsMath(text) || containsCitation(text)
-    ? parseInlineContentWithCitations(text)
-    : [new TextRun(text)];
+  const cleaned = cleanCjkSpacing(text);
+  const children = containsMath(cleaned) || containsCitation(cleaned)
+    ? parseInlineContentWithCitations(cleaned)
+    : [new TextRun(cleaned)];
 
   return new Paragraph({
     ...overrides,
@@ -498,7 +511,7 @@ function buildInlineMathRuns(text, options = {}) {
     text: value,
     bold,
     italics: normalItalic,
-    font: { ascii: 'Cambria Math', eastAsia: normalEastAsia, hAnsi: 'Cambria Math' },
+    font: { ascii: 'Times New Roman', eastAsia: normalEastAsia, hAnsi: 'Times New Roman' },
   });
 
   const mathRun = (value) => new TextRun({
@@ -554,7 +567,7 @@ function centeredText(text, options = {}) {
       text,
       bold,
       size,
-      font: { ascii: 'Cambria Math', eastAsia: 'SimHei', hAnsi: 'Cambria Math' },
+      font: { ascii: 'Times New Roman', eastAsia: 'SimHei', hAnsi: 'Times New Roman' },
     })],
   });
 }
@@ -716,9 +729,9 @@ function buildContentFromMarkdown(markdownPath) {
       continue;
     }
 
-    if (line === '## \u76ee\u5f55') {
+    if (/^#{1,3}\s*\u76ee\s*\u5f55\s*$/.test(line)) {
       i += 1;
-      while (i < lines.length && !lines[i].startsWith('# ')) {
+      while (i < lines.length && !/^#{1,6}\s+/.test(lines[i].trim())) {
         i += 1;
       }
       continue;
@@ -758,12 +771,8 @@ function buildContentFromMarkdown(markdownPath) {
           ...parseInlineContentWithCitations(line.replace(/^\u5173\u952e\u8bcd[:\uff1a]\s*/, '')),
         ],
       }));
-      if (abstractInserted && !generatedToc) {
-        content.push(pageBreak());
-        content.push(new TableOfContents('\u76ee\u5f55', { hyperlink: true, headingStyleRange: '1-3' }));
-        content.push(pageBreak());
-        generatedToc = true;
-      }
+      // SHNU order: TOC is placed after English Abstract (handled at section assembly)
+      // Do NOT force-insert TOC right after Chinese keywords.
       i += 1;
       continue;
     }
@@ -922,7 +931,7 @@ function h1(text) {
       new TextRun({
         text: `${currentChapter} `,
         bold: true,
-        font: { ascii: 'Cambria Math', eastAsia: 'SimHei', hAnsi: 'Cambria Math' },
+        font: { ascii: 'Times New Roman', eastAsia: 'SimHei', hAnsi: 'Times New Roman' },
       }),
       ...buildInlineMathRuns(text, { bold: true, normalEastAsia: 'SimHei' }),
     ],
@@ -940,7 +949,7 @@ function h2(text) {
       new TextRun({
         text: `${currentChapter}.${currentSection} `,
         bold: true,
-        font: { ascii: 'Cambria Math', eastAsia: 'SimHei', hAnsi: 'Cambria Math' },
+        font: { ascii: 'Times New Roman', eastAsia: 'SimHei', hAnsi: 'Times New Roman' },
       }),
       ...buildInlineMathRuns(text, { bold: true, normalEastAsia: 'SimHei' }),
     ],
@@ -957,7 +966,7 @@ function h3(text) {
       new TextRun({
         text: `${currentChapter}.${currentSection}.${currentSubsection} `,
         bold: true,
-        font: { ascii: 'Cambria Math', eastAsia: 'SimHei', hAnsi: 'Cambria Math' },
+        font: { ascii: 'Times New Roman', eastAsia: 'SimHei', hAnsi: 'Times New Roman' },
       }),
       ...buildInlineMathRuns(text, { bold: true, normalEastAsia: 'SimHei' }),
     ],
@@ -972,7 +981,7 @@ function h3(text) {
 function figCaption(label) {
   return new Paragraph({
     style: 'FigureCaption',
-    children: buildInlineMathRuns(label, { bold: true, normalEastAsia: 'SimSun' }),
+    children: buildInlineMathRuns(label, { bold: false, normalEastAsia: 'SimSun' }),
   });
 }
 
@@ -980,7 +989,7 @@ function figCaption(label) {
 function tableCaption(label) {
   return new Paragraph({
     style: 'TableCaption',
-    children: buildInlineMathRuns(label, { bold: true, normalEastAsia: 'SimSun' }),
+    children: buildInlineMathRuns(label, { bold: true, normalEastAsia: 'SimHei' }),
   });
 }
 
@@ -1304,110 +1313,264 @@ const NUMBERING = {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ██  CONTENT SECTION — Edit below this line  ████████████████████████████████
+// SHNU Multi-Section Architecture (Headers, Duplex Outer Page Numbers & Sections)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Reset counters before building content
+function makeShnuHeader(titleText) {
+  return new Header({
+    children: [
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        indent: { firstLine: 0 },
+        spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },
+        border: {
+          bottom: { style: BorderStyle.SINGLE, size: 6, space: 1, color: '000000' },
+        },
+        children: [
+          new TextRun({
+            text: titleText,
+            size: 21, // 五号 10.5pt
+            font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' },
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+function makeEmptyHeaderFooter() {
+  return new Paragraph({ indent: { firstLine: 0 }, children: [] });
+}
+
+function makeShnuOuterFooter(alignment) {
+  return new Footer({
+    children: [
+      new Paragraph({
+        alignment,
+        indent: { firstLine: 0 },
+        spacing: { before: 0, after: 0, line: 240, lineRule: LineRuleType.AUTO },
+        children: [
+          new TextRun({
+            size: 21,
+            font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' },
+            children: [PageNumber.CURRENT],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+/**
+ * Build a SHNU-compliant Word section.
+ * - noHeaderFooter=true: Cover & Declarations (no header, no page number)
+ * - pageNumberFormat=NumberFormat.UPPER_ROMAN: Abstract / TOC (I, II, III...)
+ * - pageNumberFormat=NumberFormat.DECIMAL: Body chapters, References, Appendix (1, 2, 3...)
+ * - Duplex printing: odd pages (default) right-aligned, even pages left-aligned (outer side)
+ */
+function buildShnuSection({
+  headerText = '',
+  pageNumberFormat = NumberFormat.DECIMAL,
+  pageNumberStart = undefined,
+  noHeaderFooter = false,
+  children = [],
+}) {
+  const pageProps = {
+    size: { width: PAGE_W, height: PAGE_H },
+    margin: { top: MARGIN_TB, right: MARGIN_LR, bottom: MARGIN_TB, left: MARGIN_LR, header: 1134, footer: 1134 },
+  };
+  if (!noHeaderFooter) {
+    pageProps.pageNumbers = pageNumberStart !== undefined
+      ? { formatType: pageNumberFormat, start: pageNumberStart }
+      : { formatType: pageNumberFormat };
+  }
+
+  return {
+    properties: { page: pageProps },
+    headers: noHeaderFooter
+      ? { default: new Header({ children: [makeEmptyHeaderFooter()] }), even: new Header({ children: [makeEmptyHeaderFooter()] }) }
+      : { default: makeShnuHeader(headerText), even: makeShnuHeader(headerText) },
+    footers: noHeaderFooter
+      ? { default: new Footer({ children: [makeEmptyHeaderFooter()] }), even: new Footer({ children: [makeEmptyHeaderFooter()] }) }
+      : { default: makeShnuOuterFooter(AlignmentType.RIGHT), even: makeShnuOuterFooter(AlignmentType.LEFT) },
+    children,
+  };
+}
+
+/**
+ * Post-process .docx buffer to guarantee SHNU OOXML settings:
+ *   1. Disable Word auto-spacing between CJK and Latin/digits:
+ *      <w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>
+ *   2. Set footnotes to restart numbering on every page:
+ *      <w:numRestart w:val="eachPage"/>
+ */
+async function patchShnuOoxml(buffer) {
+  let JSZip;
+  try {
+    JSZip = require('jszip');
+  } catch (_) {
+    return buffer; // Fallback gracefully if jszip is not directly resolvable
+  }
+  const zip = await JSZip.loadAsync(buffer);
+  if (zip.file('word/styles.xml')) {
+    let stylesXml = await zip.file('word/styles.xml').async('string');
+    if (!stylesXml.includes('w:autoSpaceDE')) {
+      stylesXml = stylesXml.replace(
+        /<w:pPrDefault>\s*<w:pPr>/,
+        '<w:pPrDefault><w:pPr><w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>'
+      );
+      zip.file('word/styles.xml', stylesXml);
+    }
+  }
+  if (zip.file('word/settings.xml')) {
+    let settingsXml = await zip.file('word/settings.xml').async('string');
+    if (!settingsXml.includes('w:numRestart')) {
+      settingsXml = settingsXml.replace(
+        '</w:settings>',
+        '<w:footnotePr><w:numRestart w:val="eachPage"/></w:footnotePr></w:settings>'
+      );
+      zip.file('word/settings.xml', settingsXml);
+    }
+  }
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ██  CONTENT SECTION — Clean SHNU Applied Economics Multi-Section Template  ██
+// ─────────────────────────────────────────────────────────────────────────────
+
 resetHeadingCounters();
 
-const CONTENT = INPUT_MARKDOWN
-  ? buildContentFromMarkdown(INPUT_MARKDOWN)
+const SECTIONS = INPUT_MARKDOWN
+  ? [
+      buildShnuSection({
+        headerText: '正文',
+        pageNumberFormat: NumberFormat.DECIMAL,
+        pageNumberStart: 1,
+        children: buildContentFromMarkdown(INPUT_MARKDOWN),
+      }),
+    ]
   : [
-      new Paragraph({
-        alignment: AlignmentType.CENTER,
-        spacing:   { before: 0, after: 240 },
-        indent:    { firstLine: 0 },
-        children:  [new TextRun({ text: '????', bold: true, size: 36,
-                                  font: { ascii: 'Cambria Math', eastAsia: 'SimHei', hAnsi: 'Cambria Math' } })],
-      }),
-      new Paragraph({
-        alignment: AlignmentType.CENTER,
-        indent:    { firstLine: 0 },
-        children:  [new TextRun({ text: '??', bold: true })],
-      }),
-      body('???????????Q-learning????????????????'),
-      new Paragraph({
-        indent:    { firstLine: 0 },
-        children:  [
-          new TextRun({ text: '\u5173\u952e\u8bcd\uff1a', bold: true }),
-          new TextRun('?????Q-learning?????????'),
+      // Section 1: 封面与声明（无页眉、无页码）
+      buildShnuSection({
+        noHeaderFooter: true,
+        children: [
+          new Paragraph({
+            alignment: AlignmentType.RIGHT,
+            indent: { firstLine: 0 },
+            children: [new TextRun({ text: '学校代码：10270', size: 24, font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } })],
+          }),
+          blank(),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            indent: { firstLine: 0 },
+            spacing: { before: 480, after: 120, line: 240, lineRule: LineRuleType.AUTO },
+            children: [new TextRun({ text: '硕士学位论文', size: 80, font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } })],
+          }),
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            indent: { firstLine: 0 },
+            spacing: { before: 0, after: 360, line: 240, lineRule: LineRuleType.AUTO },
+            children: [new TextRun({ text: '（学术学位）', size: 44, font: { ascii: 'Times New Roman', eastAsia: 'SimHei', hAnsi: 'Times New Roman' } })],
+          }),
+          centeredText('上海师范大学应用经济学硕士学位论文示例', { size: 28, bold: true, spacing: { before: 120, after: 120 } }),
+          centeredText('Sample Master Thesis in Applied Economics at SHNU', { size: 28, bold: false, spacing: { before: 0, after: 360 } }),
         ],
       }),
-      pageBreak(),
-      h1Manual('????'),
-      blank(),
-      body('?????Reinforcement Learning??????????????'),
-      h2('????'),
-      blank(),
-      body('??????????????????[1][2]'),
-      h3('????'),
-      blank(),
-      body('?????????????????'),
-      blank(),
-      body('Q-Learning ??????:'),
-      blank(),
-      formula('Q_n(x, a) = (1 - \\alpha_n) Q_{n-1}(x, a) + \\alpha_n [r_n + \\gamma V_{n-1}(y_n)]', 1),
-      blank(),
-      blank(),
-      tableCaption('? 1-1 ????'),
-      threeLineTable(
-        ['??', '??'],
-        [
-          ['S',   '????????????????'],
-          ['A',   '?????????????????'],
-          ['Q?(x,a)', 'Q?????n??????x???a???'],
+      // Section 2: 中文摘要（罗马数字 I 起始）
+      buildShnuSection({
+        headerText: '摘  要',
+        pageNumberFormat: NumberFormat.UPPER_ROMAN,
+        pageNumberStart: 1,
+        children: [
+          plainHeading(HeadingLevel.HEADING_1, '摘  要'),
+          body('本示例文档用于验证上海师范大学应用经济学学术学位硕士论文的多节排版结构、页眉页脚、三线表与原生公式功能。'),
+          new Paragraph({
+            indent: { firstLine: 480 },
+            children: [
+              new TextRun({ text: '关键词：', bold: true, font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } }),
+              new TextRun({ text: '应用经济学；多技能人力资本；招聘数据', font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } }),
+            ],
+          }),
         ],
-        [1800, 7270]
-      ),
-      blank(),
-      h1Manual('????'),
-      blank(),
-      body('????????? Q-learning ???'),
-      pageBreak(),
-      new Paragraph({
-        heading: HeadingLevel.HEADING_1,
-        indent:  { firstLine: 0 },
-        children: [new TextRun('????')],
       }),
-      blank(),
-      ref('Watkins C J C H, Dayan P. Q-learning[J]. Machine learning, 1992, 8(3): 279-292.'),
-      ref('Sutton R S, Barto A G. Reinforcement Learning: An Introduction[M]. 2nd ed. Cambridge: MIT Press, 2018.'),
+      // Section 3: 英文摘要（续编罗马数字）
+      buildShnuSection({
+        headerText: 'Abstract',
+        pageNumberFormat: NumberFormat.UPPER_ROMAN,
+        children: [
+          plainHeading(HeadingLevel.HEADING_1, 'Abstract'),
+          new Paragraph({
+            alignment: AlignmentType.BOTH,
+            indent: { firstLine: 480 },
+            children: [new TextRun({ text: 'This sample thesis demonstrates the Shanghai Normal University Applied Economics formatting specification with multi-section page numbering.', font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } })],
+          }),
+          new Paragraph({
+            indent: { firstLine: 480 },
+            children: [
+              new TextRun({ text: 'Key Words: ', bold: true, font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } }),
+              new TextRun({ text: 'Applied Economics; Multi-Skill Human Capital; Job Postings', font: { ascii: 'Times New Roman', eastAsia: 'SimSun', hAnsi: 'Times New Roman' } }),
+            ],
+          }),
+        ],
+      }),
+      // Section 4: 目录（位于英文摘要之后，续编罗马数字）
+      buildShnuSection({
+        headerText: '目录',
+        pageNumberFormat: NumberFormat.UPPER_ROMAN,
+        children: [
+          plainHeading(HeadingLevel.HEADING_1, '目  录'),
+          new TableOfContents('目录', { hyperlink: true, headingStyleRange: '1-3' }),
+        ],
+      }),
+      // Section 5: 第1章 绪论（阿拉伯数字从 1 重新开始）
+      buildShnuSection({
+        headerText: '第1章 绪论',
+        pageNumberFormat: NumberFormat.DECIMAL,
+        pageNumberStart: 1,
+        children: [
+          h1Manual('第1章 绪论'),
+          h2('研究背景'),
+          body('已有研究表明，技术进步正在重塑企业内部的技能组合结构（Acemoglu和Autor，2011）。'),
+          formula('Y_i = \alpha + \beta X_i + \varepsilon_i', '1-1'),
+          tableCaption('表 1-1 主要变量定义'),
+          threeLineTable(
+            ['变量符号', '变量含义'],
+            [['Y', '多技能需求指标'], ['X', '年份虚拟变量']],
+            [2000, CONTENT_W - 2000]
+          ),
+        ],
+      }),
+      // Section 6: 参考文献（续编阿拉伯数字）
+      buildShnuSection({
+        headerText: '参考文献',
+        pageNumberFormat: NumberFormat.DECIMAL,
+        children: [
+          plainHeading(HeadingLevel.HEADING_1, '参考文献'),
+          ref('Acemoglu D, Autor D. Skills, tasks and technologies: Implications for employment and earnings[M]//Handbook of Labor Economics. Amsterdam: Elsevier, 2011: 1043-1171.'),
+        ],
+      }),
     ];
 
-// ?????????????????????????????????????????????????????????????????????????????
+// ─────────────────────────────────────────────────────────────────────────────
 // Build & write document
 // ─────────────────────────────────────────────────────────────────────────────
 
 const doc = new Document({
-  styles:    STYLES,
+  evenAndOddHeaderAndFooters: true,
+  styles: STYLES,
   numbering: NUMBERING,
-  sections: [{
-    properties: {
-      page: {
-        size:   { width: PAGE_W, height: PAGE_H },
-        margin: { top: MARGIN_TB, right: MARGIN_LR, bottom: MARGIN_TB, left: MARGIN_LR, header: 1134, footer: 1134 },
-      },
-    },
-    footers: {
-      default: new Footer({
-        children: [
-          new Paragraph({
-            alignment: AlignmentType.CENTER,
-            indent:    { firstLine: 0 },
-            children:  [new TextRun({ children: [PageNumber.CURRENT] })],
-          }),
-        ],
-      }),
-    },
-    children: CONTENT,
-  }],
+  sections: SECTIONS,
 });
 
-Packer.toBuffer(doc).then(buf => {
-  const out = path.resolve(OUTPUT_PATH);
-  fs.writeFileSync(out, buf);
-  console.log(`✓  Written: ${out}`);
-}).catch(err => {
-  console.error('Error building document:', err.message);
-  process.exit(1);
-});
+Packer.toBuffer(doc)
+  .then(buf => patchShnuOoxml(buf))
+  .then(buf => {
+    const out = path.resolve(OUTPUT_PATH);
+    fs.writeFileSync(out, buf);
+    console.log(`✓  Written: ${out}`);
+  })
+  .catch(err => {
+    console.error('Error building document:', err.message);
+    process.exit(1);
+  });
